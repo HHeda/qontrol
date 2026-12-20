@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import time
 import warnings
 from collections.abc import Callable
@@ -105,6 +106,8 @@ def optimize(
     Returns:
         Optimized parameters from the final timestep.
     """
+    opt_options = dict(opt_options or {})
+
     # check deprecated options
     if 'ignore_termination' in opt_options:
         warnings.warn(
@@ -324,6 +327,10 @@ def _setup_optimization(
     opt_options: dict,
 ) -> tuple[Callable, OptState]:
     """Setup Jit-compiled step function and optimizer state."""
+    optimizer_supports_extra_args = _optimizer_supports_extra_args(optimizer)
+
+    def value_fn(_parameters: ArrayLike | dict) -> Array:
+        return loss(_parameters, costs, model, method, gradient, dq_options)[0]
 
     @jax.jit
     def single_step(
@@ -332,7 +339,17 @@ def _setup_optimization(
         grads, aux = jax.grad(loss, has_aux=True)(
             _parameters, costs, model, method, gradient, dq_options
         )
-        updates, _opt_state = optimizer.update(grads, _opt_state)
+        if optimizer_supports_extra_args:
+            updates, _opt_state = optimizer.update(
+                grads,
+                _opt_state,
+                _parameters,
+                value=aux[0],
+                grad=grads,
+                value_fn=value_fn,
+            )
+        else:
+            updates, _opt_state = optimizer.update(grads, _opt_state, _parameters)
         _parameters = optax.apply_updates(_parameters, updates)
         return _parameters, grads, _opt_state, aux
 
@@ -347,6 +364,18 @@ def _setup_optimization(
         opt_state = jax.tree.map(lambda *args: jnp.stack(args), *opt_state)
         return batch_step, opt_state
     return single_step, optimizer.init(parameters)
+
+
+def _optimizer_supports_extra_args(optimizer: GradientTransformation) -> bool:
+    """Check whether an Optax optimizer update function supports extra kwargs."""
+    try:
+        signature = inspect.signature(optimizer.update)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
 
 
 def _check_for_termination(  # noqa PLR0911
